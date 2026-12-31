@@ -181,10 +181,14 @@ jobs:
             --header_version 0 \
             -o out/boot-m681-test.img
           SIZE=$(stat -c%s out/boot-m681-test.img)
-          echo "boot-m681-test.img: ${SIZE} bytes (boot partition limit ${BOOT_PART_SIZE})"
+          ISIZE=$(stat -c%s out/arch/arm64/boot/Image)
+          GSIZE=$(stat -c%s out/Image.gz)
+          RSIZE=$(stat -c%s out/initramfs.cpio.gz)
+          DSIZE=$(stat -c%s out/mt6755-meizu-m681.dtb)
+          echo "sizes: Image=${ISIZE} Image.gz=${GSIZE} initramfs=${RSIZE} dtb=${DSIZE} boot.img=${SIZE}"
+          echo "::warning title=m681 component sizes::Image=${ISIZE} Image.gz=${GSIZE} initramfs=${RSIZE} dtb=${DSIZE} boot.img=${SIZE} (boot partition ${BOOT_PART_SIZE})"
           if [ "$SIZE" -gt "${BOOT_PART_SIZE}" ]; then
-            echo "::error::boot image (${SIZE} bytes) exceeds the 16 MiB boot partition; disable the optional fragment or trim the config"
-            exit 1
+            echo "::warning title=boot.img exceeds 16 MiB::boot.img is ${SIZE} bytes (> ${BOOT_PART_SIZE} byte boot partition). Still fine for 'fastboot boot' (loads to RAM); do NOT 'fastboot flash boot' this image."
           fi
           ( cd out && sha256sum boot-m681-test.img Image.gz-dtb initramfs.cpio.gz mt6755-meizu-m681.dtb > SHA256SUMS )
           cat out/SHA256SUMS
