@@ -3,7 +3,7 @@
 # Keep this file small: the boot partition is 16 MiB and must hold kernel + initramfs + dtb.
 # See docs/M681-config-dts-gap.md for the rationale of each symbol.
 
-CONFIG_KERNEL_GZIP=y
+# NOTE: the workflow gzips arch/arm64/boot/Image itself (Image.gz target is not used)
 CONFIG_DEBUG_INFO_NONE=y
 
 # ---- initramfs ----

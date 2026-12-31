@@ -109,7 +109,7 @@ jobs:
           missing=0
           for s in DRM_SIMPLEDRM DRM_FBDEV_EMULATION FRAMEBUFFER_CONSOLE VT \
                    PSTORE_CONSOLE PSTORE_PMSG USB_MTU3 BLK_DEV_INITRD RD_GZIP \
-                   KERNEL_GZIP EXT4_FS TMPFS DEVTMPFS CGROUPS; do
+                   EXT4_FS TMPFS DEVTMPFS CGROUPS; do
             if grep -q "^CONFIG_${s}=y$" ../out/.config; then
               echo "OK   CONFIG_${s}=y"
             else
