@@ -1,0 +1,33 @@
+# M681 (Meizu M3 Note, MT6755) mainline 6.18 bring-up fragment — required part
+# Merged on top of: arm64 defconfig  +  arch/arm64/configs/remeizu.config (from the kernel tree)
+# Keep this file small: the boot partition is 16 MiB and must hold kernel + initramfs + dtb.
+# See docs/M681-config-dts-gap.md for the rationale of each symbol.
+
+CONFIG_KERNEL_GZIP=y
+CONFIG_DEBUG_INFO_NONE=y
+
+# ---- initramfs ----
+CONFIG_BLK_DEV_INITRD=y
+CONFIG_RD_GZIP=y
+
+# ---- L1-L4: console on the LK framebuffer (simpledrm -> fbcon) + pstore/ramoops ----
+CONFIG_DRM_SIMPLEDRM=y
+CONFIG_DRM_FBDEV_EMULATION=y
+CONFIG_FRAMEBUFFER_CONSOLE=y
+CONFIG_VT=y
+CONFIG_PSTORE_CONSOLE=y
+CONFIG_PSTORE_PMSG=y
+
+# ---- USB: M681 is mtu3 (peripheral only), replaces the USB_MUSB_* entries ----
+CONFIG_USB_MTU3=y
+CONFIG_USB_MTU3_GADGET=y
+
+# ---- rootfs (ext4 label "m681root") and what Arch systemd expects ----
+CONFIG_EXT4_FS=y
+CONFIG_TMPFS=y
+CONFIG_DEVTMPFS=y
+CONFIG_DEVTMPFS_MOUNT=y
+CONFIG_CGROUPS=y
+CONFIG_INOTIFY_USER=y
+CONFIG_FANOTIFY=y
+CONFIG_UNIX=y

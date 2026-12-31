@@ -1,0 +1,109 @@
+#!/bin/sh
+# M681 (Meizu M3 Note / MT6755) bring-up initramfs /init
+#
+# 1. mounts proc/sys/devtmpfs/run/tmp
+# 2. looks for a rootfs: cmdline "m681.root=/dev/mmcblk0pN" or partition labelled "m681root"
+#    (Arch Linux ARM rootfs is built with that label)
+# 3. if found: mounts it and switch_root into systemd
+# 4. if not found: starts root debug shells on the framebuffer console (tty0) and UART0 (ttyS0)
+#
+# DEBUG ONLY: the debug shells have no password. Do not ship this initramfs as a secure system.
+# Built from: Alpine minirootfs (busybox) + this file.
+
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin
+
+mkdir -p /proc /sys /dev /run /tmp /newroot
+mount -t proc     proc     /proc
+mount -t sysfs    sysfs    /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+mkdir -p /dev/pts
+mount -t devpts devpts /dev/pts 2>/dev/null
+mount -t tmpfs  tmpfs  /run
+mount -t tmpfs  tmpfs  /tmp
+
+echo "m681-initramfs: start, kernel $(uname -r)"
+
+CMDLINE="$(cat /proc/cmdline 2>/dev/null)"
+
+# value of KEY=... in /proc/cmdline
+arg() {
+	for w in $CMDLINE; do
+		case "$w" in
+			"$1="*) echo "${w#*=}"; return 0 ;;
+		esac
+	done
+	return 1
+}
+
+ROOT_DEV="$(arg m681.root || true)"
+if [ -n "$ROOT_DEV" ]; then
+	if [ -b "$ROOT_DEV" ]; then
+		echo "m681-initramfs: using m681.root=$ROOT_DEV"
+	else
+		echo "m681-initramfs: m681.root=$ROOT_DEV is not a block device"
+		ROOT_DEV=""
+	fi
+fi
+
+# fall back to scanning eMMC/SD partitions for LABEL="m681root"
+if [ -z "$ROOT_DEV" ]; then
+	for p in /dev/mmcblk0p* /dev/mmcblk1p* /dev/sd*; do
+		[ -b "$p" ] || continue
+		info="$(blkid "$p" 2>/dev/null || true)"
+		case "$info" in
+			*'LABEL="m681root"'*) ROOT_DEV="$p"; break ;;
+		esac
+	done
+fi
+
+if [ -n "$ROOT_DEV" ]; then
+	echo "m681-initramfs: rootfs candidate $ROOT_DEV (label m681root)"
+	if mount -t ext4 -o rw,noatime "$ROOT_DEV" /newroot; then
+		INIT=""
+		if [ -x /newroot/usr/lib/systemd/systemd ]; then
+			INIT=/usr/lib/systemd/systemd
+		elif [ -x /newroot/sbin/init ]; then
+			INIT=/sbin/init
+		fi
+		if [ -n "$INIT" ]; then
+			echo "m681-initramfs: switch_root to $INIT on $ROOT_DEV"
+			for d in proc sys dev run; do
+				mount -o move "/$d" "/newroot/$d" 2>/dev/null || true
+			done
+			if command -v switch_root >/dev/null 2>&1; then
+				exec switch_root /newroot "$INIT"
+			else
+				exec busybox switch_root /newroot "$INIT"
+			fi
+		fi
+		echo "m681-initramfs: no init found on $ROOT_DEV, falling back to debug shell"
+		umount /newroot 2>/dev/null || true
+	else
+		echo "m681-initramfs: mount $ROOT_DEV failed, falling back to debug shell"
+	fi
+fi
+
+# ---------- no rootfs: debug shell ----------
+echo "m681-initramfs: no rootfs found."
+echo "  prepare one (ext4, label m681root): see README of the m681-ci repo"
+echo "  or pass m681.root=/dev/mmcblk0pN on the kernel cmdline"
+echo "  starting debug shell (root, no password; UART0 115200 8N1 and tty0)"
+
+spawn_shell() {
+	dev="$1"
+	while true; do
+		if [ -c "$dev" ]; then
+			setsid sh -c "exec sh -i <$dev >$dev 2>&1"
+		fi
+		sleep 2
+	done
+}
+
+[ -c /dev/ttyS0 ] && spawn_shell /dev/ttyS0 &
+[ -c /dev/tty0 ] && spawn_shell /dev/tty0 &
+
+if [ -c /dev/ttyS0 ] || [ -c /dev/tty0 ]; then
+	wait
+else
+	while true; do sleep 3600; done
+fi

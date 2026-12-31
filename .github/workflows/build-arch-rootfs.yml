@@ -1,0 +1,200 @@
+name: build-arch-rootfs
+
+# Builds an Arch Linux ARM (generic aarch64) root filesystem customized for the
+# Meizu M3 Note M681 (3 GB RAM + 32 GB eMMC target):
+#   - drops ALARM's own kernel images (we boot our own mainline 6.18 kernel)
+#   - hostname / fstab (root = LABEL=m681root)
+#   - serial console getty on UART0 (ttyS0), autologin root (bring-up only)
+#   - one-shot first-boot pacman keyring init
+#   - optional ext4 image (gzip) with label m681root, ready for `fastboot flash userdata`
+# and attaches the result to the rolling prerelease "rootfs-arch-m681-latest".
+
+on:
+  workflow_dispatch:
+    inputs:
+      output_format:
+        description: "rootfs artifact format"
+        type: choice
+        options:
+          - tar.gz
+          - ext4.gz
+        default: tar.gz
+      image_size_mb:
+        description: "ext4 image size in MB (ext4.gz only; userdata partition is ~10.87 GiB)"
+        required: false
+        default: "6144"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-arch-rootfs-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rootfs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/powershell /usr/share/swift /usr/local/.ghcup /usr/lib/jvm || true
+          sudo apt-get clean
+          df -h /
+
+      - name: Install tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libarchive-tools curl ca-certificates gzip xz-utils e2fsprogs
+          df -h /
+
+      - name: Download Arch Linux ARM generic aarch64 rootfs
+        run: |
+          set -euo pipefail
+          URL="http://os.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz"
+          for i in 1 2 3; do
+            if curl -fL --retry 3 --connect-timeout 20 -o alarm.tar.gz "$URL"; then break; fi
+            sleep 10
+          done
+          test -s alarm.tar.gz
+          if curl -fsSL --max-time 30 "${URL}.md5" -o alarm.tar.gz.md5; then
+            MD5=$(awk '{print $1}' alarm.tar.gz.md5)
+            echo "${MD5}  alarm.tar.gz" | md5sum -c -
+          else
+            echo "::warning::md5 file not available, skipping checksum check"
+          fi
+          ls -lh alarm.tar.gz
+
+      - name: Extract rootfs
+        run: |
+          set -euo pipefail
+          sudo mkdir -p rootfs
+          sudo bsdtar -xpf alarm.tar.gz -C rootfs
+          sudo rm -rf rootfs/boot/Image rootfs/boot/Image.gz rootfs/boot/dtbs \
+            rootfs/boot/initramfs-linux-fallback.img rootfs/boot/initramfs-linux.img
+          test -x rootfs/usr/lib/systemd/systemd || { echo "::error::systemd not found in Arch Linux ARM rootfs"; exit 1; }
+          test -e rootfs/usr/bin/pacman || { echo "::error::pacman not found in rootfs"; exit 1; }
+          sudo du -sh rootfs
+
+      - name: Customize rootfs for M681
+        run: |
+          set -euo pipefail
+          R=rootfs
+
+          echo "m681" | sudo tee "$R/etc/hostname" >/dev/null
+
+          sudo tee "$R/etc/fstab" >/dev/null <<'EOF'
+          # M681: rootfs is mounted by the initramfs (label m681root), then switch_root to systemd
+          LABEL=m681root  /      ext4   defaults,noatime,errors=remount-ro  0  1
+          proc            /proc  proc   defaults                            0  0
+          tmpfs           /tmp   tmpfs  defaults,nosuid,nodev               0  0
+          EOF
+
+          sudo mkdir -p "$R/etc/systemd/system/getty.target.wants" \
+                        "$R/etc/systemd/system/serial-getty@ttyS0.service.d" \
+                        "$R/etc/systemd/system/multi-user.target.wants" \
+                        "$R/etc/systemd/network"
+
+          sudo ln -sf /usr/lib/systemd/system/serial-getty@.service \
+                      "$R/etc/systemd/system/getty.target.wants/serial-getty@ttyS0.service"
+
+          sudo tee "$R/etc/systemd/system/serial-getty@ttyS0.service.d/autologin.conf" >/dev/null <<'EOF'
+          [Service]
+          ExecStart=
+          ExecStart=-/usr/bin/agetty --noclear --keep-baud 115200,57600,38400,9600 -a root %I linux
+          EOF
+
+          sudo tee "$R/etc/systemd/system/m681-pacman-key.service" >/dev/null <<'EOF'
+          [Unit]
+          Description=Initialize Arch Linux ARM pacman keyring (first boot)
+          ConditionPathExists=!/etc/pacman.d/gnupg/trustdb.gpg
+          Wants=haveged.service
+          After=haveged.service
+
+          [Service]
+          Type=oneshot
+          ExecStart=/bin/sh -c 'pacman-key --init && pacman-key --populate archlinuxarm'
+          RemainAfterExit=yes
+          TimeoutStartSec=900
+
+          [Install]
+          WantedBy=multi-user.target
+          EOF
+
+          sudo ln -sf /etc/systemd/system/m681-pacman-key.service \
+                      "$R/etc/systemd/system/multi-user.target.wants/m681-pacman-key.service"
+
+          sudo tee "$R/etc/systemd/network/10-usb0.network" >/dev/null <<'EOF'
+          [Match]
+          Name=usb0
+
+          [Network]
+          DHCP=yes
+          EOF
+
+          sudo tee "$R/etc/motd" >/dev/null <<'EOF'
+          Meizu M3 Note (M681) - Arch Linux ARM (aarch64) bring-up image
+          - Kernel: mainline 6.18 built from ReMeizu/linux-remeizu (NOT the ALARM linux-aarch64 package)
+          - Logins: root / root, alarm / alarm  -> change with: passwd
+          - Serial UART0 (ttyS0, 115200 8N1): autologin root (bring-up only)
+          - First boot initialises the pacman keyring (m681-pacman-key.service), can take a few minutes
+          - Wi-Fi / BT / audio / modem / charging are not supported by the current kernel yet
+          EOF
+
+          sudo truncate -s 0 "$R/etc/machine-id" 2>/dev/null || true
+          sudo rm -rf "$R/var/cache/pacman/pkg"/* 2>/dev/null || true
+
+          echo "=== rootfs sanity ==="
+          sudo ls -l "$R/etc/systemd/system/getty.target.wants/" "$R/etc/systemd/system/multi-user.target.wants/" | head -20
+          test -f "$R/etc/fstab"
+
+      - name: Pack rootfs tarball
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.output_format == 'tar.gz' }}
+        run: |
+          set -euo pipefail
+          sudo tar --numeric-owner -czpf alarm-rootfs-m681.tar.gz -C rootfs .
+          ls -lh alarm-rootfs-m681.tar.gz
+          sha256sum alarm-rootfs-m681.tar.gz > alarm-rootfs-m681.tar.gz.sha256
+          df -h /
+
+      - name: Build ext4 image (gzip, label m681root)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.output_format == 'ext4.gz' }}
+        run: |
+          set -euo pipefail
+          SIZE_MB="${{ inputs.image_size_mb }}"
+          IMG="alarm-rootfs-m681-ext4.img"
+          truncate -s "${SIZE_MB}M" "$IMG"
+          sudo mke2fs -q -t ext4 -L m681root -m 0 -d rootfs "$IMG"
+          sudo chown "$(id -u):$(id -g)" "$IMG"
+          gzip -1 -c "$IMG" > alarm-rootfs-m681-ext4.img.gz
+          rm -f "$IMG"
+          ls -lh alarm-rootfs-m681-ext4.img.gz
+          sha256sum alarm-rootfs-m681-ext4.img.gz > alarm-rootfs-m681-ext4.img.gz.sha256
+          df -h /
+
+      - name: Publish rolling release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: rootfs-arch-m681-latest
+          name: "M681 Arch Linux ARM rootfs (rolling)"
+          prerelease: true
+          overwrite_files: true
+          fail_on_unmatched_files: true
+          body: |
+            Arch Linux ARM generic aarch64 rootfs, customized for the Meizu M3 Note M681 (3 GB + 32 GB).
+
+            - source: `http://os.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz`
+            - removed ALARM's own kernel (`/boot/Image*`, `/boot/dtbs`); boot with `boot-m681-test.img` from the `kernel-m681-latest` release
+            - root filesystem label: `m681root`; default logins `root/root`, `alarm/alarm`
+            - serial console `ttyS0` autologin root (bring-up only); first boot runs `pacman-key --init`
+            - output: `tar.gz` (extract directly onto an ext4 partition labelled `m681root`) or `ext4.gz` (gunzip, then flash to `userdata`)
+
+            Notes: Wi-Fi/BT/audio/modem/charging are not available yet. Keep a full backup and a stock flash package.
+          files: |
+            alarm-rootfs-m681*.gz
+            alarm-rootfs-m681*.sha256

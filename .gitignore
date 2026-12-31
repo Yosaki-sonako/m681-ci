@@ -1,0 +1,11 @@
+# build outputs / large binaries
+*.img
+*.img.gz
+*.tar.gz
+*.cpio.gz
+*.sha256
+out/
+src/
+initramfs-root/
+rootfs/
+alarm.tar.gz
