@@ -12,6 +12,16 @@
 
 export PATH=/sbin:/bin:/usr/sbin:/usr/bin
 
+spawn_shell() {
+	dev="$1"
+	while true; do
+		if [ -c "$dev" ]; then
+			setsid sh -c "exec sh -i <$dev >$dev 2>&1"
+		fi
+		sleep 2
+	done
+}
+
 mkdir -p /proc /sys /dev /run /tmp /newroot
 mount -t proc     proc     /proc
 mount -t sysfs    sysfs    /sys
@@ -83,26 +93,79 @@ if [ -n "$ROOT_DEV" ]; then
 	fi
 fi
 
+# ---------- USB serial console (ACM gadget, so we can debug without UART/screen) ----------
+# mtu3 is peripheral-only on M681; configfs + f_acm are built in (USB_CONFIGFS, USB_CONFIGFS_ACM).
+setup_usb_serial() {
+	mount -t configfs none /sys/kernel/config 2>/dev/null || true
+	[ -d /sys/kernel/config/usb_gadget ] || { echo "m681-initramfs: no configfs usb_gadget"; return 1; }
+	G=/sys/kernel/config/usb_gadget/m681
+	mkdir -p "$G" 2>/dev/null || true
+	[ -e "$G/idVendor" ] || return 1
+	echo 0x1d6b > "$G/idVendor"
+	echo 0x0104 > "$G/idProduct"
+	echo 0x0100 > "$G/bcdDevice"
+	echo 0x0200 > "$G/bcdUSB"
+	mkdir -p "$G/strings/0x409"
+	echo "Meizu" > "$G/strings/0x409/manufacturer"
+	echo "M681 bringup serial" > "$G/strings/0x409/product"
+	echo "m681-0001" > "$G/strings/0x409/serialnumber"
+	mkdir -p "$G/configs/c.1/strings/0x409"
+	echo "ACM serial" > "$G/configs/c.1/strings/0x409/configuration"
+	echo 250 > "$G/configs/c.1/MaxPower"
+	mkdir -p "$G/functions/acm.usb0"
+	[ -e "$G/configs/c.1/acm.usb0" ] || ln -s "$G/functions/acm.usb0" "$G/configs/c.1/acm.usb0"
+	# the UDC is registered by the mtu3 driver; name is usually "11271000.usb"
+	i=0
+	while [ $i -lt 30 ]; do
+		UDC="$(ls /sys/class/udc 2>/dev/null | head -n1)"
+		[ -n "$UDC" ] && break
+		i=$((i + 1))
+		sleep 1
+	done
+	if [ -z "$UDC" ]; then
+		echo "m681-initramfs: no UDC found (mtu3 not probed?)"
+		return 1
+	fi
+	echo "m681-initramfs: binding acm.usb0 to UDC $UDC"
+	echo "$UDC" > "$G/UDC" 2>/dev/null || { echo "m681-initramfs: UDC bind failed"; return 1; }
+	return 0
+}
+
+# Bring the gadget up in the background (do not delay the shells)
+(
+	mount -t sysfs sysfs /sys 2>/dev/null || true
+	if setup_usb_serial; then
+		i=0
+		while [ $i -lt 30 ] && [ ! -c /dev/ttyGS0 ]; do i=$((i + 1)); sleep 1; done
+		if [ -c /dev/ttyGS0 ]; then
+			echo "m681-initramfs: USB serial ready on /dev/ttyGS0"
+			spawn_shell /dev/ttyGS0
+		else
+			echo "m681-initramfs: ttyGS0 did not appear after UDC bind"
+		fi
+	fi
+) &
+
+# give the gadget a moment so dmesg is visible on the USB serial console too
+sleep 3
+if [ -c /dev/ttyGS0 ]; then
+	{
+		echo "==== m681-initramfs: dmesg ===="
+		dmesg 2>/dev/null || cat /dev/kmsg 2>/dev/null
+		echo "==== end dmesg ===="
+	} > /dev/ttyGS0 2>&1 &
+fi
+
 # ---------- no rootfs: debug shell ----------
 echo "m681-initramfs: no rootfs found."
 echo "  prepare one (ext4, label m681root): see README of the m681-ci repo"
 echo "  or pass m681.root=/dev/mmcblk0pN on the kernel cmdline"
-echo "  starting debug shell (root, no password; UART0 115200 8N1 and tty0)"
-
-spawn_shell() {
-	dev="$1"
-	while true; do
-		if [ -c "$dev" ]; then
-			setsid sh -c "exec sh -i <$dev >$dev 2>&1"
-		fi
-		sleep 2
-	done
-}
+echo "  starting debug shell (root, no password; UART0 115200 8N1, tty0 and USB serial /dev/ttyGS0)"
 
 [ -c /dev/ttyS0 ] && spawn_shell /dev/ttyS0 &
 [ -c /dev/tty0 ] && spawn_shell /dev/tty0 &
 
-if [ -c /dev/ttyS0 ] || [ -c /dev/tty0 ]; then
+if [ -c /dev/ttyS0 ] || [ -c /dev/tty0 ] || [ -c /dev/ttyGS0 ]; then
 	wait
 else
 	while true; do sleep 3600; done
