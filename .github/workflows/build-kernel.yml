@@ -65,8 +65,8 @@ jobs:
       TAGS_OFFSET: "0x03f88000"
       PAGESIZE: "2048"
       BOARD_ID: "1480869018"
-      # Verified working recovery-path cmdline (avoid earlycon/console=ttyS0 which can hang early boot)
-      MBOOT_CMDLINE: "bootopt=64S3,32N2,64N2 androidboot.hardware=mt6755 androidboot.fstab_suffix=remeizu androidboot.selinux=permissive clk_ignore_unused androidboot.boot_devices=11230000.msdc0"
+      # Short cmdline (< 96 B LK truncation limit): upright 180-deg fbcon + keep LK DISP PD/clocks alive
+      MBOOT_CMDLINE: "bootopt=64S3,32N2,64N2 clk_ignore_unused pd_ignore_unused fbcon=rotate:2"
     steps:
       - uses: actions/checkout@v4
 
@@ -113,7 +113,7 @@ jobs:
           make O=../out olddefconfig
           echo "=== required symbols ==="
           missing=0
-          for s in DEBUG_FS MAGIC_SYSRQ USB_MTU3 USB_MTU3_GADGET \
+          for s in DEBUG_FS MAGIC_SYSRQ FRAMEBUFFER_CONSOLE_ROTATION USB_MTU3 USB_MTU3_GADGET \
                    USB_CONFIGFS USB_CONFIGFS_ACM MMC_MTK MMC_BLOCK \
                    COMMON_CLK_MT6755 PINCTRL_MT6755 MTK_PMIC_WRAP \
                    PSTORE_CONSOLE PSTORE_PMSG PSTORE_RAM \
@@ -154,6 +154,9 @@ jobs:
           echo "=== kpd-pins ==="
           grep -A10 'kpd-pins' out/mt6755-meizu-m681.dts
           grep -A10 'kpd-pins' out/mt6755-meizu-m681.dts | grep -q 'bias-pull-up = <0x65>'
+          echo "=== simple-framebuffer ==="
+          grep -A8 'framebuffer@99be0000' out/mt6755-meizu-m681.dts
+          grep -A4 'framebuffer@99be0000' out/mt6755-meizu-m681.dts | grep -q 'simple-framebuffer'
           echo "DTB verification PASSED!"
 
       - name: Package kernel (Image.gz-dtb)

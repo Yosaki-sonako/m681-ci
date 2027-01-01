@@ -1,11 +1,14 @@
 #!/bin/sh
-# M681 (Meizu M3 Note / MT6755) bring-up initramfs /init  (v1.2)
+# M681 (Meizu M3 Note / MT6755) bring-up initramfs /init  (v1.4)
 #
 # 1. mounts proc/sys/devtmpfs/run/tmp
 # 2. waits briefly for /dev/mmcblk0 if needed, then looks for a rootfs:
-#    cmdline "m681.root=/dev/mmcblk0pN" or partition labelled "m681root"
+#    a) cmdline "m681.root=/dev/mmcblk0pN"
+#    b) partition labelled "m681root"
+#    c) loop image "/local/tmp/m681root.img" on /dev/mmcblk0p31 (userdata, preserves Flyme)
 # 3. if found: mounts it, binds USB ACM gadget synchronously (no switch_root race),
-#    enables serial-getty@ttyGS0, moves mounts, and exec switch_root into systemd
+#    installs standalone m681-ttygs0.service (no dev-ttyGS0.device dependency),
+#    moves mounts, and exec switch_root into systemd
 # 4. if not found: brings up USB ACM gadget (/dev/ttyGS0) + debug shells (exact v1 path)
 #
 # DEBUG ONLY: the debug shells have no password. Do not ship this initramfs as a secure system.
@@ -34,17 +37,30 @@ setup_usb_serial() {
 	[ -e "$G/idVendor" ] || return 1
 	echo 0x1d6b > "$G/idVendor"
 	echo 0x0104 > "$G/idProduct"
-	echo 0x0100 > "$G/bcdDevice"
+	echo 0x0101 > "$G/bcdDevice"
 	echo 0x0200 > "$G/bcdUSB"
+	echo 0xEF > "$G/bDeviceClass"
+	echo 0x02 > "$G/bDeviceSubClass"
+	echo 0x01 > "$G/bDeviceProtocol"
+	echo 1 > "$G/os_desc/use" 2>/dev/null || true
+	echo 0xcd > "$G/os_desc/b_vendor_code" 2>/dev/null || true
+	echo "MSFT100" > "$G/os_desc/qw_sign" 2>/dev/null || true
 	mkdir -p "$G/strings/0x409"
 	echo "Meizu" > "$G/strings/0x409/manufacturer"
-	echo "M681 bringup serial" > "$G/strings/0x409/product"
+	echo "M681 Linux USB" > "$G/strings/0x409/product"
 	echo "m681-0001" > "$G/strings/0x409/serialnumber"
 	mkdir -p "$G/configs/c.1/strings/0x409"
-	echo "ACM serial" > "$G/configs/c.1/strings/0x409/configuration"
+	echo "ACM+NCM" > "$G/configs/c.1/strings/0x409/configuration"
 	echo 250 > "$G/configs/c.1/MaxPower"
+	[ -e "$G/os_desc/c.1" ] || ln -s "$G/configs/c.1" "$G/os_desc/c.1" 2>/dev/null || true
 	mkdir -p "$G/functions/acm.usb0"
 	[ -e "$G/configs/c.1/acm.usb0" ] || ln -s "$G/functions/acm.usb0" "$G/configs/c.1/acm.usb0"
+	if mkdir -p "$G/functions/ncm.usb0" 2>/dev/null; then
+		echo "WINNCM" > "$G/functions/ncm.usb0/os_desc/interface.ncm/compatible_id" 2>/dev/null || true
+		echo "02:68:10:00:00:01" > "$G/functions/ncm.usb0/dev_addr" 2>/dev/null || true
+		echo "02:68:10:00:00:02" > "$G/functions/ncm.usb0/host_addr" 2>/dev/null || true
+		[ -e "$G/configs/c.1/ncm.usb0" ] || ln -s "$G/functions/ncm.usb0" "$G/configs/c.1/ncm.usb0"
+	fi
 	# the UDC is registered by the mtu3 driver; name is usually "11271000.usb"
 	i=0
 	while [ $i -lt 30 ]; do
@@ -62,7 +78,7 @@ setup_usb_serial() {
 	return 0
 }
 
-mkdir -p /proc /sys /dev /run /tmp /newroot
+mkdir -p /proc /sys /dev /run /tmp /newroot /hostdata
 mount -t proc     proc     /proc
 mount -t sysfs    sysfs    /sys
 mount -t devtmpfs devtmpfs /dev 2>/dev/null
@@ -113,6 +129,28 @@ if [ -z "$ROOT_DEV" ]; then
 	done
 fi
 
+# fall back to loop image on userdata (/dev/mmcblk0p31) so Flyme data stays intact
+USING_LOOP=0
+LOOP_DEV=""
+if [ -z "$ROOT_DEV" ] && [ -b /dev/mmcblk0p31 ]; then
+	LOOP_PATH="$(arg m681.loop || echo /local/tmp/m681root.img)"
+	if mount -t ext4 -o rw,noatime /dev/mmcblk0p31 /hostdata 2>/dev/null; then
+		if [ -f "/hostdata${LOOP_PATH}" ]; then
+			LOOP_DEV="$(losetup -f 2>/dev/null || echo /dev/loop0)"
+			if losetup "$LOOP_DEV" "/hostdata${LOOP_PATH}" 2>/dev/null; then
+				echo "m681-initramfs: attached loop rootfs $LOOP_DEV -> /hostdata${LOOP_PATH}"
+				ROOT_DEV="$LOOP_DEV"
+				USING_LOOP=1
+			else
+				echo "m681-initramfs: losetup failed for /hostdata${LOOP_PATH}"
+				umount /hostdata 2>/dev/null || true
+			fi
+		else
+			umount /hostdata 2>/dev/null || true
+		fi
+	fi
+fi
+
 if [ -n "$ROOT_DEV" ]; then
 	echo "m681-initramfs: rootfs candidate $ROOT_DEV"
 	if mount -t ext4 -o rw,noatime "$ROOT_DEV" /newroot; then
@@ -129,16 +167,45 @@ if [ -n "$ROOT_DEV" ]; then
 				i=0
 				while [ $i -lt 5 ] && [ ! -c /dev/ttyGS0 ]; do i=$((i + 1)); sleep 1; done
 			fi
-			# Keep a USB serial console after switch_root: serial-getty on ttyGS0
-			if [ -d /newroot/etc/systemd/system ] && [ -f /newroot/usr/lib/systemd/system/serial-getty@.service ]; then
-				mkdir -p /newroot/etc/systemd/system/getty.target.wants
-				ln -sf /usr/lib/systemd/system/serial-getty@.service \
-					/newroot/etc/systemd/system/getty.target.wants/serial-getty@ttyGS0.service
-				if [ -d /newroot/etc/systemd/system/serial-getty@ttyS0.service.d ]; then
-					mkdir -p /newroot/etc/systemd/system/serial-getty@ttyGS0.service.d
-					cp -a /newroot/etc/systemd/system/serial-getty@ttyS0.service.d/. \
-						/newroot/etc/systemd/system/serial-getty@ttyGS0.service.d/ 2>/dev/null || true
-				fi
+			# Install a standalone ttyGS0 autologin service WITHOUT BindsTo=dev-ttyGS0.device
+			# (systemd drop-ins cannot clear BindsTo=, and dev-ttyGS0.device timed out on boot).
+			if [ -d /newroot/etc/systemd/system ]; then
+				rm -f /newroot/etc/systemd/system/getty.target.wants/serial-getty@ttyGS0.service \
+				      /newroot/etc/systemd/system/getty.target.wants/serial-getty@ttyS0.service
+				mkdir -p /newroot/etc/systemd/system/multi-user.target.wants \
+				         /newroot/etc/systemd/logind.conf.d
+				cat > /newroot/etc/systemd/system/m681-ttygs0.service <<'EOF'
+[Unit]
+Description=M681 USB-ACM Serial Autologin Shell (ttyGS0)
+After=systemd-user-sessions.service
+
+[Service]
+ExecStart=-/usr/bin/agetty --noreset --noclear --keep-baud 115200,57600,38400,9600 -a root - linux
+Type=idle
+Restart=always
+RestartSec=1
+UtmpIdentifier=GS0
+StandardInput=tty
+StandardOutput=tty
+TTYPath=/dev/ttyGS0
+TTYReset=yes
+TTYVHangup=yes
+IgnoreSIGPIPE=no
+SendSIGHUP=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+				ln -sf /etc/systemd/system/m681-ttygs0.service \
+					/newroot/etc/systemd/system/multi-user.target.wants/m681-ttygs0.service
+				cat > /newroot/etc/systemd/logind.conf.d/m681.conf <<'EOF'
+[Login]
+HandlePowerKey=reboot
+EOF
+			fi
+			# Avoid e2fsck aborting on an already-rw-mounted loop rootfs
+			if [ "$USING_LOOP" = "1" ] && [ -d /newroot/etc/systemd/system ]; then
+				ln -sf /dev/null /newroot/etc/systemd/system/systemd-fsck-root.service
 			fi
 			echo "m681-initramfs: switch_root to $INIT on $ROOT_DEV"
 			for d in proc sys dev run; do
@@ -147,6 +214,10 @@ if [ -n "$ROOT_DEV" ]; then
 			if [ -d /config ]; then
 				mkdir -p /newroot/config
 				mount -o move /config /newroot/config 2>/dev/null || true
+			fi
+			if [ "$USING_LOOP" = "1" ]; then
+				mkdir -p /newroot/hostdata
+				mount -o move /hostdata /newroot/hostdata 2>/dev/null || true
 			fi
 			if command -v switch_root >/dev/null 2>&1; then
 				exec switch_root /newroot "$INIT"
@@ -158,6 +229,10 @@ if [ -n "$ROOT_DEV" ]; then
 		umount /newroot 2>/dev/null || true
 	else
 		echo "m681-initramfs: mount $ROOT_DEV failed, falling back to debug shell"
+	fi
+	if [ "$USING_LOOP" = "1" ]; then
+		losetup -d "$LOOP_DEV" 2>/dev/null || true
+		umount /hostdata 2>/dev/null || true
 	fi
 fi
 

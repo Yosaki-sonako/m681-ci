@@ -31,7 +31,8 @@ CONFIG_UNIX=y
 CONFIG_PACKET=y
 CONFIG_NETDEVICES=y
 
-# ---- Console & crash logging ----
+# ---- Console, display rotation & crash logging ----
+CONFIG_FRAMEBUFFER_CONSOLE_ROTATION=y
 CONFIG_PSTORE=y
 CONFIG_PSTORE_CONSOLE=y
 CONFIG_PSTORE_PMSG=y
