@@ -1,33 +1,43 @@
-# M681 (Meizu M3 Note, MT6755) mainline 6.18 bring-up fragment — required part
-# Merged on top of: arm64 defconfig  +  arch/arm64/configs/remeizu.config (from the kernel tree)
-# Keep this file small: the boot partition is 16 MiB and must hold kernel + initramfs + dtb.
-# See docs/M681-config-dts-gap.md for the rationale of each symbol.
+# M681 (Meizu M3 Note, MT6755) mainline 6.18 overlay fragment
+# Merged on top of configs/m681-slim16.config (the real-device-verified slim16 base)
+# Keeps Image.gz ~8 MiB so boot.img stays well under the 16 MiB recovery partition limit.
 
-# NOTE: the workflow gzips arch/arm64/boot/Image itself (Image.gz target is not used)
+CONFIG_LOCALVERSION="-m681-fix"
 CONFIG_DEBUG_INFO_NONE=y
 
-# ---- initramfs ----
-CONFIG_BLK_DEV_INITRD=y
-CONFIG_RD_GZIP=y
+# ---- Diagnostics (missing in upstream slim16) ----
+CONFIG_DEBUG_FS=y
+CONFIG_MAGIC_SYSRQ=y
 
-# ---- L1-L4: console on the LK framebuffer (simpledrm -> fbcon) + pstore/ramoops ----
-CONFIG_DRM_SIMPLEDRM=y
-CONFIG_DRM_FBDEV_EMULATION=y
-CONFIG_FRAMEBUFFER_CONSOLE=y
-CONFIG_VT=y
-CONFIG_PSTORE_CONSOLE=y
-CONFIG_PSTORE_PMSG=y
-
-# ---- USB: M681 is mtu3 (peripheral only), replaces the USB_MUSB_* entries ----
+# ---- USB: M681 has no extcon/role-switch; force Gadget-only MTU3 ----
 CONFIG_USB_MTU3=y
 CONFIG_USB_MTU3_GADGET=y
+# CONFIG_USB_MTU3_DUAL_ROLE is not set
 
-# ---- rootfs (ext4 label "m681root") and what Arch systemd expects ----
+# ---- initramfs, storage, and Arch Linux ARM systemd requirements ----
+CONFIG_BLK_DEV_INITRD=y
+CONFIG_RD_GZIP=y
+CONFIG_BLK_DEV_LOOP=y
 CONFIG_EXT4_FS=y
 CONFIG_TMPFS=y
+CONFIG_TMPFS_POSIX_ACL=y
+CONFIG_AUTOFS_FS=y
 CONFIG_DEVTMPFS=y
 CONFIG_DEVTMPFS_MOUNT=y
 CONFIG_CGROUPS=y
 CONFIG_INOTIFY_USER=y
 CONFIG_FANOTIFY=y
 CONFIG_UNIX=y
+CONFIG_PACKET=y
+CONFIG_NETDEVICES=y
+
+# ---- Console & crash logging ----
+CONFIG_PSTORE=y
+CONFIG_PSTORE_CONSOLE=y
+CONFIG_PSTORE_PMSG=y
+CONFIG_PSTORE_RAM=y
+CONFIG_USB_CONFIGFS=y
+CONFIG_USB_CONFIGFS_ACM=y
+CONFIG_USB_CONFIGFS_ECM=y
+CONFIG_USB_CONFIGFS_NCM=y
+CONFIG_USB_CONFIGFS_RNDIS=y

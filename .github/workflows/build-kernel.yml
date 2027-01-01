@@ -2,17 +2,21 @@ name: build-kernel
 
 # Builds, for the Meizu M3 Note M681 (MT6755):
 #   Image.gz + mt6755-meizu-m681.dtb -> Image.gz-dtb
-#   a small Alpine/busybox initramfs with the M681 bring-up /init
-#   boot-m681-test.img (Android boot header v0, M681 LK layout)
+#   a small Alpine/busybox initramfs with the M681 bring-up /init (v1.2)
+#   boot-m681.img (Android boot header v0, M681 LK layout, < 16 MiB for recovery partition)
 # and attaches them to the rolling prerelease "kernel-m681-latest".
 
 on:
   workflow_dispatch:
     inputs:
-      kernel_ref:
-        description: "linux-remeizu branch/tag to build"
+      kernel_repo:
+        description: "Kernel git repository URL"
         required: false
-        default: "remeizu-6.18"
+        default: "https://github.com/Yosaki-sonako/linux-remeizu.git"
+      kernel_ref:
+        description: "Kernel branch/tag to build"
+        required: false
+        default: "m681-fix"
       extra:
         description: "Merge optional fragment (PANFROST / audio / thermal / FT touch)"
         type: boolean
@@ -22,7 +26,7 @@ on:
         type: boolean
         default: true
       cmdline_append:
-        description: "Extra kernel cmdline appended to the default"
+        description: "Extra kernel cmdline appended to the verified recovery default"
         required: false
         default: ""
   push:
@@ -47,11 +51,11 @@ jobs:
     env:
       ARCH: arm64
       CROSS_COMPILE: aarch64-linux-gnu-
-      KERNEL_REPO: https://github.com/ReMeizu/linux-remeizu.git
-      KERNEL_REF: ${{ inputs.kernel_ref || 'remeizu-6.18' }}
-      # M681 LK layout, taken from ReMeizu/android_device_meizu_m681 BoardConfig.mk:
+      KERNEL_REPO: ${{ inputs.kernel_repo || 'https://github.com/Yosaki-sonako/linux-remeizu.git' }}
+      KERNEL_REF: ${{ inputs.kernel_ref || 'm681-fix' }}
+      # M681 LK layout (verified on real hardware via recovery partition):
       #   base 0x40078000 + kernel_offset 0x8000  -> 0x40080000
-      #   base + ramdisk_offset 0x04f88000        -> 0x45000000 (matches "initrd=0x45000000,0x1000000")
+      #   base + ramdisk_offset 0x04f88000        -> 0x45000000
       #   base + tags_offset 0x03f88000           -> 0x44000000
       BOOT_PART_SIZE: "16777216"
       BOOT_BASE: "0x40078000"
@@ -61,7 +65,8 @@ jobs:
       TAGS_OFFSET: "0x03f88000"
       PAGESIZE: "2048"
       BOARD_ID: "1480869018"
-      MBOOT_CMDLINE: "bootopt=64S3,32N2,64N2 maxcpus=2 initrd=0x45000000,0x1000000 clk_ignore_unused pd_ignore_unused cma=64M console=tty0 console=ttyS0,115200n8 earlycon=mtk8250,mmio32,0x11002000 loglevel=7"
+      # Verified working recovery-path cmdline (avoid earlycon/console=ttyS0 which can hang early boot)
+      MBOOT_CMDLINE: "bootopt=64S3,32N2,64N2 androidboot.hardware=mt6755 androidboot.fstab_suffix=remeizu androidboot.selinux=permissive clk_ignore_unused androidboot.boot_devices=11230000.msdc0"
     steps:
       - uses: actions/checkout@v4
 
@@ -78,10 +83,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             gcc-aarch64-linux-gnu libc6-dev-arm64-cross bc bison flex \
-            libssl-dev libelf-dev cpio kmod gzip xz-utils git curl ca-certificates
+            libssl-dev libelf-dev cpio kmod gzip xz-utils git curl ca-certificates \
+            device-tree-compiler
           aarch64-linux-gnu-gcc --version | head -n1
 
-      - name: Clone linux-remeizu (shallow)
+      - name: Clone kernel tree (shallow)
         run: |
           set -euo pipefail
           for i in 1 2 3; do
@@ -92,13 +98,13 @@ jobs:
           test -d src/.git
           git -C src log -1 --format='kernel commit: %H %ad %s' --date=short
 
-      - name: Configure (defconfig + remeizu.config + m681 fragments)
+      - name: Configure (m681-slim16.config + m681.fragment)
         run: |
           set -euo pipefail
+          mkdir -p out
+          cp configs/m681-slim16.config out/.config
+          cp configs/m681.fragment out/m681.fragment
           cd src
-          make O=../out defconfig
-          make O=../out remeizu.config
-          cp ../configs/m681.fragment ../out/m681.fragment
           scripts/kconfig/merge_config.sh -m -O ../out ../out/.config ../out/m681.fragment
           if [ "${{ inputs.extra }}" = "true" ]; then
             cp ../configs/optional/m681-extra.fragment ../out/m681-extra.fragment
@@ -107,9 +113,12 @@ jobs:
           make O=../out olddefconfig
           echo "=== required symbols ==="
           missing=0
-          for s in DRM_SIMPLEDRM DRM_FBDEV_EMULATION FRAMEBUFFER_CONSOLE VT \
-                   PSTORE_CONSOLE PSTORE_PMSG USB_MTU3 BLK_DEV_INITRD RD_GZIP \
-                   EXT4_FS TMPFS DEVTMPFS CGROUPS; do
+          for s in DEBUG_FS MAGIC_SYSRQ USB_MTU3 USB_MTU3_GADGET \
+                   USB_CONFIGFS USB_CONFIGFS_ACM MMC_MTK MMC_BLOCK \
+                   COMMON_CLK_MT6755 PINCTRL_MT6755 MTK_PMIC_WRAP \
+                   PSTORE_CONSOLE PSTORE_PMSG PSTORE_RAM \
+                   BLK_DEV_INITRD RD_GZIP BLK_DEV_LOOP EXT4_FS \
+                   TMPFS TMPFS_POSIX_ACL AUTOFS_FS DEVTMPFS CGROUPS; do
             if grep -q "^CONFIG_${s}=y$" ../out/.config; then
               echo "OK   CONFIG_${s}=y"
             else
@@ -118,8 +127,8 @@ jobs:
             fi
           done
           test "$missing" = "0"
-          echo "=== relevant ==="
-          grep -E '^CONFIG_(USB_MTU3_GADGET|DRM_PANFROST|SND_SOC_MT6797_MT6351|TOUCHSCREEN_EDT_FT5X06|MTK_THERMAL|USB_MUSB|COMMON_CLK_MT6755|PINCTRL_MT6755|DRM_MEDIATEK|TOUCHSCREEN_GOODIX)=' ../out/.config || true
+          echo "=== check USB_MTU3_DUAL_ROLE is disabled ==="
+          ! grep -q "^CONFIG_USB_MTU3_DUAL_ROLE=y$" ../out/.config
 
       - name: Build Image and dtbs
         run: |
@@ -127,6 +136,25 @@ jobs:
           cd src
           make O=../out -j"$(nproc)" Image dtbs
           ls -lh ../out/arch/arm64/boot/Image ../out/arch/arm64/boot/dts/mediatek/mt6755-meizu-m681.dtb
+
+      - name: Verify M681 DTB fixes
+        run: |
+          set -euo pipefail
+          DTB=out/arch/arm64/boot/dts/mediatek/mt6755-meizu-m681.dtb
+          dtc -I dtb -O dts "$DTB" > out/mt6755-meizu-m681.dts
+          echo "=== apmixedsys ==="
+          grep -A8 'clock-controller@1000c000' out/mt6755-meizu-m681.dts
+          grep -A8 'clock-controller@1000c000' out/mt6755-meizu-m681.dts | grep -q 'clock-names = "clk26m"'
+          echo "=== mmc@11230000 ==="
+          grep -A10 'mmc@11230000' out/mt6755-meizu-m681.dts
+          grep -A4 'mmc@11230000' out/mt6755-meizu-m681.dts | grep -q 'mediatek,mt6797-mmc'
+          echo "=== mmc0-default-pins ==="
+          grep -A18 'mmc0-default-pins' out/mt6755-meizu-m681.dts
+          grep -A18 'mmc0-default-pins' out/mt6755-meizu-m681.dts | grep -q 'bias-pull-up = <0x65>'
+          echo "=== kpd-pins ==="
+          grep -A10 'kpd-pins' out/mt6755-meizu-m681.dts
+          grep -A10 'kpd-pins' out/mt6755-meizu-m681.dts | grep -q 'bias-pull-up = <0x65>'
+          echo "DTB verification PASSED!"
 
       - name: Package kernel (Image.gz-dtb)
         run: |
@@ -166,7 +194,10 @@ jobs:
       - name: Pack boot.img (Android boot v0, M681 LK layout)
         run: |
           set -euo pipefail
-          CMDLINE="${{ env.MBOOT_CMDLINE }} ${{ inputs.cmdline_append }}"
+          CMDLINE="${{ env.MBOOT_CMDLINE }}"
+          if [ -n "${{ inputs.cmdline_append }}" ]; then
+            CMDLINE="${CMDLINE} ${{ inputs.cmdline_append }}"
+          fi
           python3 scripts/mkbootimg.py \
             --kernel out/Image.gz-dtb \
             --ramdisk out/initramfs.cpio.gz \
@@ -179,18 +210,19 @@ jobs:
             --pagesize "${{ env.PAGESIZE }}" \
             --board "${{ env.BOARD_ID }}" \
             --header_version 0 \
-            -o out/boot-m681-test.img
-          SIZE=$(stat -c%s out/boot-m681-test.img)
+            -o out/boot-m681-fix.img
+          SIZE=$(stat -c%s out/boot-m681-fix.img)
           ISIZE=$(stat -c%s out/arch/arm64/boot/Image)
           GSIZE=$(stat -c%s out/Image.gz)
           RSIZE=$(stat -c%s out/initramfs.cpio.gz)
           DSIZE=$(stat -c%s out/mt6755-meizu-m681.dtb)
           echo "sizes: Image=${ISIZE} Image.gz=${GSIZE} initramfs=${RSIZE} dtb=${DSIZE} boot.img=${SIZE}"
-          echo "::warning title=m681 component sizes::Image=${ISIZE} Image.gz=${GSIZE} initramfs=${RSIZE} dtb=${DSIZE} boot.img=${SIZE} (boot partition ${BOOT_PART_SIZE})"
           if [ "$SIZE" -gt "${BOOT_PART_SIZE}" ]; then
-            echo "::warning title=boot.img exceeds 16 MiB::boot.img is ${SIZE} bytes (> ${BOOT_PART_SIZE} byte boot partition). Still fine for 'fastboot boot' (loads to RAM); do NOT 'fastboot flash boot' this image."
+            echo "::error::boot.img (${SIZE} bytes) exceeds 16 MiB (${BOOT_PART_SIZE} bytes) recovery partition!"
+            exit 1
           fi
-          ( cd out && sha256sum boot-m681-test.img Image.gz-dtb initramfs.cpio.gz mt6755-meizu-m681.dtb > SHA256SUMS )
+          ( cd out && md5sum boot-m681-fix.img Image.gz-dtb initramfs.cpio.gz mt6755-meizu-m681.dtb > MD5SUMS && sha256sum boot-m681-fix.img Image.gz-dtb initramfs.cpio.gz mt6755-meizu-m681.dtb > SHA256SUMS )
+          cat out/MD5SUMS
           cat out/SHA256SUMS
 
       - name: Upload build artifacts
@@ -200,13 +232,15 @@ jobs:
           if-no-files-found: error
           retention-days: 30
           path: |
-            out/boot-m681-test.img
+            out/boot-m681-fix.img
             out/Image.gz-dtb
             out/mt6755-meizu-m681.dtb
+            out/mt6755-meizu-m681.dts
             out/Image.gz
             out/initramfs.cpio.gz
             out/System.map
             out/m681.config
+            out/MD5SUMS
             out/SHA256SUMS
 
       - name: Publish rolling release
@@ -219,16 +253,15 @@ jobs:
           overwrite_files: true
           fail_on_unmatched_files: true
           body: |
-            M681 (Meizu M3 Note) mainline Linux boot kit.
+            M681 (Meizu M3 Note) mainline 6.18 boot kit (for recovery partition).
 
-            - kernel source: `ReMeizu/linux-remeizu` ref `${{ inputs.kernel_ref || 'remeizu-6.18' }}` (shallow build at `${{ github.sha }}`)
-            - config: arm64 defconfig + remeizu.config + `configs/m681.fragment`${{ inputs.extra && ' + configs/optional/m681-extra.fragment' || '' }}
-            - assets: `boot-m681-test.img` (template; use `fastboot boot` first), `Image.gz-dtb`, `initramfs.cpio.gz`, `SHA256SUMS`
-
-            Test with: `fastboot boot boot-m681-test.img` (do NOT flash before the first boot is verified).
-            Full notes: repo README.
+            - kernel source: `${{ env.KERNEL_REPO }}` ref `${{ env.KERNEL_REF }}`
+            - config: `configs/m681-slim16.config` + `configs/m681.fragment` (DEBUG_FS=y, USB_MTU3_GADGET=y, AUTOFS_FS=y)
+            - fixes: eMMC 12-bit CKDIV (`mt6797_compat`), apmixedsys `clk26m`, `pwrap_mt6755` BIT(1) IRQ mask, `PUPD_R1R0` bias on mmc0/kpd, race-free initramfs v1.2
+            - assets: `boot-m681-fix.img` (< 16 MiB, dd to recovery), `Image.gz-dtb`, `initramfs.cpio.gz`, `MD5SUMS`, `SHA256SUMS`
           files: |
-            out/boot-m681-test.img
+            out/boot-m681-fix.img
             out/Image.gz-dtb
             out/initramfs.cpio.gz
+            out/MD5SUMS
             out/SHA256SUMS

@@ -1,11 +1,12 @@
 #!/bin/sh
-# M681 (Meizu M3 Note / MT6755) bring-up initramfs /init
+# M681 (Meizu M3 Note / MT6755) bring-up initramfs /init  (v1.2)
 #
 # 1. mounts proc/sys/devtmpfs/run/tmp
-# 2. looks for a rootfs: cmdline "m681.root=/dev/mmcblk0pN" or partition labelled "m681root"
-#    (Arch Linux ARM rootfs is built with that label)
-# 3. if found: mounts it and switch_root into systemd
-# 4. if not found: starts root debug shells on the framebuffer console (tty0) and UART0 (ttyS0)
+# 2. waits briefly for /dev/mmcblk0 if needed, then looks for a rootfs:
+#    cmdline "m681.root=/dev/mmcblk0pN" or partition labelled "m681root"
+# 3. if found: mounts it, binds USB ACM gadget synchronously (no switch_root race),
+#    enables serial-getty@ttyGS0, moves mounts, and exec switch_root into systemd
+# 4. if not found: brings up USB ACM gadget (/dev/ttyGS0) + debug shells (exact v1 path)
 #
 # DEBUG ONLY: the debug shells have no password. Do not ship this initramfs as a secure system.
 # Built from: Alpine minirootfs (busybox) + this file.
@@ -22,6 +23,45 @@ spawn_shell() {
 	done
 }
 
+# ---------- USB serial console (ACM gadget, so we can debug without UART/screen) ----------
+# mtu3 is peripheral-only on M681; configfs + f_acm are built in (USB_CONFIGFS, USB_CONFIGFS_ACM).
+setup_usb_serial() {
+	mkdir -p /config 2>/dev/null || true
+	mount -t configfs none /config 2>/dev/null || true
+	[ -d /config/usb_gadget ] || { echo "m681-initramfs: configfs usb_gadget missing (mount failed?)"; return 1; }
+	G=/config/usb_gadget/m681
+	mkdir -p "$G" 2>/dev/null || true
+	[ -e "$G/idVendor" ] || return 1
+	echo 0x1d6b > "$G/idVendor"
+	echo 0x0104 > "$G/idProduct"
+	echo 0x0100 > "$G/bcdDevice"
+	echo 0x0200 > "$G/bcdUSB"
+	mkdir -p "$G/strings/0x409"
+	echo "Meizu" > "$G/strings/0x409/manufacturer"
+	echo "M681 bringup serial" > "$G/strings/0x409/product"
+	echo "m681-0001" > "$G/strings/0x409/serialnumber"
+	mkdir -p "$G/configs/c.1/strings/0x409"
+	echo "ACM serial" > "$G/configs/c.1/strings/0x409/configuration"
+	echo 250 > "$G/configs/c.1/MaxPower"
+	mkdir -p "$G/functions/acm.usb0"
+	[ -e "$G/configs/c.1/acm.usb0" ] || ln -s "$G/functions/acm.usb0" "$G/configs/c.1/acm.usb0"
+	# the UDC is registered by the mtu3 driver; name is usually "11271000.usb"
+	i=0
+	while [ $i -lt 30 ]; do
+		UDC="$(ls /sys/class/udc 2>/dev/null | head -n1)"
+		[ -n "$UDC" ] && break
+		i=$((i + 1))
+		sleep 1
+	done
+	if [ -z "$UDC" ]; then
+		echo "m681-initramfs: no UDC found (mtu3 not probed?)"
+		return 1
+	fi
+	echo "m681-initramfs: binding acm.usb0 to UDC $UDC"
+	echo "$UDC" > "$G/UDC" 2>/dev/null || { echo "m681-initramfs: UDC bind failed"; return 1; }
+	return 0
+}
+
 mkdir -p /proc /sys /dev /run /tmp /newroot
 mount -t proc     proc     /proc
 mount -t sysfs    sysfs    /sys
@@ -32,6 +72,13 @@ mount -t tmpfs  tmpfs  /run
 mount -t tmpfs  tmpfs  /tmp
 
 echo "m681-initramfs: start, kernel $(uname -r)"
+
+# wait briefly if eMMC probe is still finishing
+i=0
+while [ $i -lt 5 ] && [ ! -b /dev/mmcblk0 ]; do
+	i=$((i + 1))
+	sleep 1
+done
 
 CMDLINE="$(cat /proc/cmdline 2>/dev/null)"
 
@@ -67,7 +114,7 @@ if [ -z "$ROOT_DEV" ]; then
 fi
 
 if [ -n "$ROOT_DEV" ]; then
-	echo "m681-initramfs: rootfs candidate $ROOT_DEV (label m681root)"
+	echo "m681-initramfs: rootfs candidate $ROOT_DEV"
 	if mount -t ext4 -o rw,noatime "$ROOT_DEV" /newroot; then
 		INIT=""
 		if [ -x /newroot/usr/lib/systemd/systemd ]; then
@@ -76,10 +123,31 @@ if [ -n "$ROOT_DEV" ]; then
 			INIT=/sbin/init
 		fi
 		if [ -n "$INIT" ]; then
+			# Bind USB ACM gadget synchronously BEFORE moving /sys, /dev, /config
+			# so there is no race with switch_root wiping the initramfs.
+			if setup_usb_serial; then
+				i=0
+				while [ $i -lt 5 ] && [ ! -c /dev/ttyGS0 ]; do i=$((i + 1)); sleep 1; done
+			fi
+			# Keep a USB serial console after switch_root: serial-getty on ttyGS0
+			if [ -d /newroot/etc/systemd/system ] && [ -f /newroot/usr/lib/systemd/system/serial-getty@.service ]; then
+				mkdir -p /newroot/etc/systemd/system/getty.target.wants
+				ln -sf /usr/lib/systemd/system/serial-getty@.service \
+					/newroot/etc/systemd/system/getty.target.wants/serial-getty@ttyGS0.service
+				if [ -d /newroot/etc/systemd/system/serial-getty@ttyS0.service.d ]; then
+					mkdir -p /newroot/etc/systemd/system/serial-getty@ttyGS0.service.d
+					cp -a /newroot/etc/systemd/system/serial-getty@ttyS0.service.d/. \
+						/newroot/etc/systemd/system/serial-getty@ttyGS0.service.d/ 2>/dev/null || true
+				fi
+			fi
 			echo "m681-initramfs: switch_root to $INIT on $ROOT_DEV"
 			for d in proc sys dev run; do
 				mount -o move "/$d" "/newroot/$d" 2>/dev/null || true
 			done
+			if [ -d /config ]; then
+				mkdir -p /newroot/config
+				mount -o move /config /newroot/config 2>/dev/null || true
+			fi
 			if command -v switch_root >/dev/null 2>&1; then
 				exec switch_root /newroot "$INIT"
 			else
@@ -93,45 +161,7 @@ if [ -n "$ROOT_DEV" ]; then
 	fi
 fi
 
-# ---------- USB serial console (ACM gadget, so we can debug without UART/screen) ----------
-# mtu3 is peripheral-only on M681; configfs + f_acm are built in (USB_CONFIGFS, USB_CONFIGFS_ACM).
-setup_usb_serial() {
-	mount -t configfs none /sys/kernel/config 2>/dev/null || true
-	[ -d /sys/kernel/config/usb_gadget ] || { echo "m681-initramfs: no configfs usb_gadget"; return 1; }
-	G=/sys/kernel/config/usb_gadget/m681
-	mkdir -p "$G" 2>/dev/null || true
-	[ -e "$G/idVendor" ] || return 1
-	echo 0x1d6b > "$G/idVendor"
-	echo 0x0104 > "$G/idProduct"
-	echo 0x0100 > "$G/bcdDevice"
-	echo 0x0200 > "$G/bcdUSB"
-	mkdir -p "$G/strings/0x409"
-	echo "Meizu" > "$G/strings/0x409/manufacturer"
-	echo "M681 bringup serial" > "$G/strings/0x409/product"
-	echo "m681-0001" > "$G/strings/0x409/serialnumber"
-	mkdir -p "$G/configs/c.1/strings/0x409"
-	echo "ACM serial" > "$G/configs/c.1/strings/0x409/configuration"
-	echo 250 > "$G/configs/c.1/MaxPower"
-	mkdir -p "$G/functions/acm.usb0"
-	[ -e "$G/configs/c.1/acm.usb0" ] || ln -s "$G/functions/acm.usb0" "$G/configs/c.1/acm.usb0"
-	# the UDC is registered by the mtu3 driver; name is usually "11271000.usb"
-	i=0
-	while [ $i -lt 30 ]; do
-		UDC="$(ls /sys/class/udc 2>/dev/null | head -n1)"
-		[ -n "$UDC" ] && break
-		i=$((i + 1))
-		sleep 1
-	done
-	if [ -z "$UDC" ]; then
-		echo "m681-initramfs: no UDC found (mtu3 not probed?)"
-		return 1
-	fi
-	echo "m681-initramfs: binding acm.usb0 to UDC $UDC"
-	echo "$UDC" > "$G/UDC" 2>/dev/null || { echo "m681-initramfs: UDC bind failed"; return 1; }
-	return 0
-}
-
-# Bring the gadget up in the background (do not delay the shells)
+# ---------- no rootfs: debug shell (proven v1 sequence) ----------
 (
 	mount -t sysfs sysfs /sys 2>/dev/null || true
 	if setup_usb_serial; then
@@ -156,7 +186,6 @@ if [ -c /dev/ttyGS0 ]; then
 	} > /dev/ttyGS0 2>&1 &
 fi
 
-# ---------- no rootfs: debug shell ----------
 echo "m681-initramfs: no rootfs found."
 echo "  prepare one (ext4, label m681root): see README of the m681-ci repo"
 echo "  or pass m681.root=/dev/mmcblk0pN on the kernel cmdline"
