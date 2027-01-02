@@ -1,0 +1,262 @@
+name: build-kernel-7.3
+
+# Builds Linux 7.3.x-Sana-M681 for the Meizu M3 Note M681 (MT6755):
+#   Image.gz + mt6755-meizu-m681.dtb -> Image.gz-dtb
+#   Alpine/busybox initramfs with the M681 bring-up /init (v1.2)
+#   boot-m681-7.3.img (Android boot header v0, M681 LK layout, < 16 MiB for recovery)
+# and publishes to the isolated rolling prerelease "kernel-m681-7.3-latest".
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: "Kernel git repository URL"
+        required: false
+        default: "https://github.com/Yosaki-sonako/linux-m681.git"
+      kernel_ref:
+        description: "Kernel branch/tag to build"
+        required: false
+        default: "m681-7.3"
+      extra:
+        description: "Merge optional fragment (PANFROST / audio / thermal / FT touch)"
+        type: boolean
+        default: true
+      release_tag:
+        description: "Rolling release tag (isolated from 6.18)"
+        required: false
+        default: "kernel-m681-7.3-latest"
+      publish_release:
+        description: "Publish rolling release kernel-m681-7.3-latest"
+        type: boolean
+        default: true
+      cmdline_append:
+        description: "Extra kernel cmdline appended to the verified recovery default"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-kernel-7.3-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  kernel-7-3:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      ARCH: arm64
+      CROSS_COMPILE: aarch64-linux-gnu-
+      KERNEL_REPO: ${{ inputs.kernel_repo || 'https://github.com/Yosaki-sonako/linux-m681.git' }}
+      KERNEL_REF: ${{ inputs.kernel_ref || 'm681-7.3' }}
+      BOOT_PART_SIZE: "16777216"
+      BOOT_BASE: "0x40078000"
+      KERNEL_OFFSET: "0x00008000"
+      RAMDISK_OFFSET: "0x04f88000"
+      SECOND_OFFSET: "0x00e88000"
+      TAGS_OFFSET: "0x03f88000"
+      PAGESIZE: "2048"
+      BOARD_ID: "1480869018"
+      MBOOT_CMDLINE: "bootopt=64S3,32N2,64N2 clk_ignore_unused pd_ignore_unused"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/powershell /usr/local/share/swift /usr/local/.ghcup /usr/lib/jvm || true
+          sudo apt-get clean
+          df -h /
+
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu libc6-dev-arm64-cross bc bison flex \
+            libssl-dev libelf-dev cpio kmod gzip xz-utils git curl ca-certificates \
+            device-tree-compiler
+          aarch64-linux-gnu-gcc --version | head -n1
+
+      - name: Clone kernel tree (shallow)
+        run: |
+          set -euo pipefail
+          for i in 1 2 3; do
+            rm -rf src
+            if git clone --depth=1 --branch "$KERNEL_REF" --single-branch "$KERNEL_REPO" src; then break; fi
+            sleep 10
+          done
+          test -d src/.git
+          git -C src log -1 --format='kernel commit: %H %ad %s' --date=short
+          head -n 5 src/Makefile
+
+      - name: Configure (m681-slim16.config + m681.fragment)
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          cp configs/m681-slim16.config out/.config
+          cp configs/m681.fragment out/m681.fragment
+          cd src
+          scripts/kconfig/merge_config.sh -m -O ../out ../out/.config ../out/m681.fragment
+          if [ "${{ inputs.extra }}" != "false" ]; then
+            cp ../configs/optional/m681-extra.fragment ../out/m681-extra.fragment
+            scripts/kconfig/merge_config.sh -m -O ../out ../out/.config ../out/m681-extra.fragment
+          fi
+          make O=../out olddefconfig
+          echo "=== required symbols ==="
+          missing=0
+          for s in DEBUG_FS MAGIC_SYSRQ FRAMEBUFFER_CONSOLE_ROTATION USB_MTU3 USB_MTU3_GADGET \
+                   USB_CONFIGFS USB_CONFIGFS_ACM MMC_MTK MMC_BLOCK \
+                   COMMON_CLK_MT6755 PINCTRL_MT6755 MTK_PMIC_WRAP \
+                   PSTORE_CONSOLE PSTORE_PMSG PSTORE_RAM \
+                   BLK_DEV_INITRD RD_GZIP BLK_DEV_LOOP EXT4_FS \
+                   TMPFS TMPFS_POSIX_ACL AUTOFS_FS DEVTMPFS CGROUPS; do
+            if grep -q "^CONFIG_${s}=y$" ../out/.config; then
+              echo "OK   CONFIG_${s}=y"
+            else
+              echo "MISS CONFIG_${s}=y"
+              missing=1
+            fi
+          done
+          test "$missing" = "0"
+          echo "=== check USB_MTU3_DUAL_ROLE is disabled ==="
+          ! grep -q "^CONFIG_USB_MTU3_DUAL_ROLE=y$" ../out/.config
+          grep '^CONFIG_LOCALVERSION=' ../out/.config
+
+      - name: Build Image and dtbs (Linux 7.3)
+        run: |
+          set -euo pipefail
+          cd src
+          make O=../out -j"$(nproc)" Image dtbs
+          ls -lh ../out/arch/arm64/boot/Image ../out/arch/arm64/boot/dts/mediatek/mt6755-meizu-m681.dtb
+
+      - name: Verify M681 DTB fixes
+        run: |
+          set -euo pipefail
+          DTB=out/arch/arm64/boot/dts/mediatek/mt6755-meizu-m681.dtb
+          dtc -I dtb -O dts "$DTB" > out/mt6755-meizu-m681.dts
+          echo "=== apmixedsys ==="
+          grep -A8 'clock-controller@1000c000' out/mt6755-meizu-m681.dts | grep -q 'clock-names = "clk26m"'
+          echo "=== mmc@11230000 ==="
+          grep -A4 'mmc@11230000' out/mt6755-meizu-m681.dts | grep -q 'mediatek,mt6797-mmc'
+          echo "=== mmc0-default-pins ==="
+          grep -A18 'mmc0-default-pins' out/mt6755-meizu-m681.dts | grep -q 'bias-pull-up = <0x65>'
+          echo "=== kpd-pins ==="
+          grep -A10 'kpd-pins' out/mt6755-meizu-m681.dts | grep -q 'bias-pull-up = <0x65>'
+          echo "=== R63350 panel + 180-deg rotation ==="
+          grep -q 'tcl,r63350-sharp' out/mt6755-meizu-m681.dts
+          grep -q 'mediatek,rotate-180' out/mt6755-meizu-m681.dts
+          echo "=== 13 MHz M681 armv8-timer + 8s power-key reset ==="
+          grep -A12 'compatible = "arm,armv8-timer"' out/mt6755-meizu-m681.dts | grep -q 'clock-frequency = <0xc65d40>'
+          grep -q 'mediatek,long-press-mode = <0x1>' out/mt6755-meizu-m681.dts
+          echo "DTB verification PASSED!"
+
+      - name: Package kernel (Image.gz-dtb)
+        run: |
+          set -euo pipefail
+          test -f out/System.map
+          gzip -9 -n -c out/arch/arm64/boot/Image > out/Image.gz
+          cp out/arch/arm64/boot/dts/mediatek/mt6755-meizu-m681.dtb out/mt6755-meizu-m681.dtb
+          cat out/Image.gz out/mt6755-meizu-m681.dtb > out/Image.gz-dtb
+          cp out/.config out/m681.config
+          ls -lh out/Image.gz out/Image.gz-dtb out/mt6755-meizu-m681.dtb out/System.map
+
+      - name: Build initramfs (Alpine minirootfs + m681 /init)
+        run: |
+          set -euo pipefail
+          BASE="https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/aarch64"
+          curl -fsSL --retry 3 "$BASE/" -o /tmp/alpine-index.html
+          FILE="$(grep -oE 'alpine-minirootfs-[0-9.]+-aarch64\.tar\.gz' /tmp/alpine-index.html | sort -u | tail -n1)"
+          test -n "$FILE"
+          echo "Alpine minirootfs: $FILE"
+          curl -fsSL --retry 3 "$BASE/$FILE" -o /tmp/alpine-minirootfs.tar.gz
+          rm -rf initramfs-root
+          mkdir -p initramfs-root
+          tar -xzf /tmp/alpine-minirootfs.tar.gz -C initramfs-root
+          rm -f initramfs-root/init
+          install -m 0755 initramfs/init initramfs-root/init
+          mkdir -p initramfs-root/proc initramfs-root/sys initramfs-root/dev \
+                   initramfs-root/run initramfs-root/tmp initramfs-root/newroot initramfs-root/etc
+          echo "m681" > initramfs-root/etc/hostname
+          ( cd initramfs-root && find . -print0 | cpio --null -o --format=newc -R root:root 2>/dev/null | gzip -9 -n > ../out/initramfs.cpio.gz )
+          ls -lh out/initramfs.cpio.gz
+          ISZ=$(stat -c%s out/initramfs.cpio.gz)
+          if [ "$ISZ" -gt 16777216 ]; then
+            echo "::error::initramfs (${ISZ} bytes) exceeds the 16 MiB initrd window"
+            exit 1
+          fi
+
+      - name: Pack boot-m681-7.3.img (Android boot v0, M681 LK layout)
+        run: |
+          set -euo pipefail
+          CMDLINE="${{ env.MBOOT_CMDLINE }}"
+          if [ -n "${{ inputs.cmdline_append }}" ]; then
+            CMDLINE="${CMDLINE} ${{ inputs.cmdline_append }}"
+          fi
+          python3 scripts/mkbootimg.py \
+            --kernel out/Image.gz-dtb \
+            --ramdisk out/initramfs.cpio.gz \
+            --cmdline "$CMDLINE" \
+            --base "${{ env.BOOT_BASE }}" \
+            --kernel_offset "${{ env.KERNEL_OFFSET }}" \
+            --ramdisk_offset "${{ env.RAMDISK_OFFSET }}" \
+            --second_offset "${{ env.SECOND_OFFSET }}" \
+            --tags_offset "${{ env.TAGS_OFFSET }}" \
+            --pagesize "${{ env.PAGESIZE }}" \
+            --board "${{ env.BOARD_ID }}" \
+            --header_version 0 \
+            -o out/boot-m681-7.3.img
+          SIZE=$(stat -c%s out/boot-m681-7.3.img)
+          ISIZE=$(stat -c%s out/arch/arm64/boot/Image)
+          GSIZE=$(stat -c%s out/Image.gz)
+          RSIZE=$(stat -c%s out/initramfs.cpio.gz)
+          DSIZE=$(stat -c%s out/mt6755-meizu-m681.dtb)
+          echo "sizes: Image=${ISIZE} Image.gz=${GSIZE} initramfs=${RSIZE} dtb=${DSIZE} boot-7.3.img=${SIZE}"
+          if [ "$SIZE" -gt "${BOOT_PART_SIZE}" ]; then
+            echo "::error::boot-m681-7.3.img (${SIZE} bytes) exceeds 16 MiB (${BOOT_PART_SIZE} bytes) recovery partition!"
+            exit 1
+          fi
+          ( cd out && md5sum boot-m681-7.3.img Image.gz-dtb initramfs.cpio.gz mt6755-meizu-m681.dtb > MD5SUMS && sha256sum boot-m681-7.3.img Image.gz-dtb initramfs.cpio.gz mt6755-meizu-m681.dtb > SHA256SUMS )
+          cat out/MD5SUMS
+          cat out/SHA256SUMS
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: m681-7.3-boot-kit-${{ github.run_number }}
+          if-no-files-found: error
+          retention-days: 30
+          path: |
+            out/boot-m681-7.3.img
+            out/Image.gz-dtb
+            out/mt6755-meizu-m681.dtb
+            out/mt6755-meizu-m681.dts
+            out/Image.gz
+            out/initramfs.cpio.gz
+            out/System.map
+            out/m681.config
+            out/MD5SUMS
+            out/SHA256SUMS
+
+      - name: Publish rolling 7.3 release
+        if: ${{ inputs.publish_release }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag || 'kernel-m681-7.3-latest' }}
+          name: "M681 Linux 7.3-Sana-M681 kernel + initramfs + boot.img (rolling)"
+          prerelease: true
+          overwrite_files: true
+          fail_on_unmatched_files: true
+          body: |
+            M681 (Meizu M3 Note / MT6755) mainline **Linux 7.3-Sana-M681** boot kit (for recovery partition).
+
+            - kernel source: `${{ env.KERNEL_REPO }}` ref `${{ env.KERNEL_REF }}`
+            - config: `configs/m681-slim16.config` + `configs/m681.fragment` + `m681-extra.fragment`
+            - assets: `boot-m681-7.3.img` (< 16 MiB, dd to recovery), `Image.gz-dtb`, `initramfs.cpio.gz`, `MD5SUMS`, `SHA256SUMS`
+          files: |
+            out/boot-m681-7.3.img
+            out/Image.gz-dtb
+            out/initramfs.cpio.gz
+            out/MD5SUMS
+            out/SHA256SUMS
