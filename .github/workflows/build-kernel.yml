@@ -66,7 +66,7 @@ jobs:
       PAGESIZE: "2048"
       BOARD_ID: "1480869018"
       # Short cmdline (< 96 B LK truncation limit): upright 180-deg fbcon + keep LK DISP PD/clocks alive
-      MBOOT_CMDLINE: "bootopt=64S3,32N2,64N2 clk_ignore_unused pd_ignore_unused fbcon=rotate:2"
+      MBOOT_CMDLINE: "bootopt=64S3,32N2,64N2 clk_ignore_unused pd_ignore_unused"
     steps:
       - uses: actions/checkout@v4
 
@@ -154,9 +154,10 @@ jobs:
           echo "=== kpd-pins ==="
           grep -A10 'kpd-pins' out/mt6755-meizu-m681.dts
           grep -A10 'kpd-pins' out/mt6755-meizu-m681.dts | grep -q 'bias-pull-up = <0x65>'
-          echo "=== simple-framebuffer ==="
-          grep -A8 'framebuffer@99be0000' out/mt6755-meizu-m681.dts
-          grep -A4 'framebuffer@99be0000' out/mt6755-meizu-m681.dts | grep -q 'simple-framebuffer'
+          echo "=== mediatek-drm R63350 panel and OVL0 rotation ==="
+          grep -A10 'panel@0' out/mt6755-meizu-m681.dts
+          grep -q 'tcl,r63350-sharp' out/mt6755-meizu-m681.dts
+          grep -q 'mediatek,rotate-180' out/mt6755-meizu-m681.dts
           echo "DTB verification PASSED!"
 
       - name: Package kernel (Image.gz-dtb)
