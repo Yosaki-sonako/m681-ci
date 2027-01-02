@@ -20,7 +20,11 @@ on:
       extra:
         description: "Merge optional fragment (PANFROST / audio / thermal / FT touch)"
         type: boolean
-        default: false
+        default: true
+      release_tag:
+        description: "Rolling release tag (e.g. kernel-m681-latest or kernel-m681-7.3-latest)"
+        required: false
+        default: "kernel-m681-latest"
       publish_release:
         description: "Publish rolling release kernel-m681-latest"
         type: boolean
@@ -106,7 +110,7 @@ jobs:
           cp configs/m681.fragment out/m681.fragment
           cd src
           scripts/kconfig/merge_config.sh -m -O ../out ../out/.config ../out/m681.fragment
-          if [ "${{ inputs.extra }}" = "true" ]; then
+          if [ "${{ inputs.extra }}" != "false" ]; then
             cp ../configs/optional/m681-extra.fragment ../out/m681-extra.fragment
             scripts/kconfig/merge_config.sh -m -O ../out ../out/.config ../out/m681-extra.fragment
           fi
@@ -251,13 +255,13 @@ jobs:
         if: ${{ github.event_name == 'push' || inputs.publish_release }}
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: kernel-m681-latest
+          tag_name: ${{ inputs.release_tag || 'kernel-m681-latest' }}
           name: "M681 kernel + initramfs + boot.img (rolling)"
           prerelease: true
           overwrite_files: true
           fail_on_unmatched_files: true
           body: |
-            M681 (Meizu M3 Note) mainline 6.18 boot kit (for recovery partition).
+            M681 (Meizu M3 Note) mainline Sana-M681 boot kit (for recovery partition).
 
             - kernel source: `${{ env.KERNEL_REPO }}` ref `${{ env.KERNEL_REF }}`
             - config: `configs/m681-slim16.config` + `configs/m681.fragment` (DEBUG_FS=y, USB_MTU3_GADGET=y, AUTOFS_FS=y)

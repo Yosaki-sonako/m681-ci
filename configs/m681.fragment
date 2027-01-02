@@ -1,8 +1,8 @@
-# M681 (Meizu M3 Note, MT6755) mainline 6.18 overlay fragment
+# M681 (Meizu M3 Note, MT6755) mainline 6.18 / 7.3 overlay fragment
 # Merged on top of configs/m681-slim16.config (the real-device-verified slim16 base)
 # Keeps Image.gz ~8 MiB so boot.img stays well under the 16 MiB recovery partition limit.
 
-CONFIG_LOCALVERSION="-m681-fix"
+CONFIG_LOCALVERSION="-Sana-M681"
 CONFIG_DEBUG_INFO_NONE=y
 
 # ---- Diagnostics (missing in upstream slim16) ----
