@@ -148,8 +148,9 @@ jobs:
           grep -q 'tcl,r63350-sharp' out/mt6755-meizu-m681.dts
           grep -q 'mediatek,rotate-180' out/mt6755-meizu-m681.dts
           echo "=== 13 MHz M681 armv8-timer + 8s power-key reset ==="
-          grep -A12 'compatible = "arm,armv8-timer"' out/mt6755-meizu-m681.dts | grep -q 'clock-frequency = <0xc65d40>'
-          grep -q 'mediatek,long-press-mode = <0x1>' out/mt6755-meizu-m681.dts
+          grep -B4 -A12 'compatible = "arm,armv8-timer"' out/mt6755-meizu-m681.dts
+          grep -B4 -A12 'compatible = "arm,armv8-timer"' out/mt6755-meizu-m681.dts | grep -q 'clock-frequency = <0xc65d40>'
+          grep -qE 'mediatek,long-press-mode = <0x0?1>' out/mt6755-meizu-m681.dts
           echo "DTB verification PASSED!"
 
       - name: Package kernel (Image.gz-dtb)
