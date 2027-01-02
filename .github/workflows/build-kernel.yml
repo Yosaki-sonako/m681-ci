@@ -12,11 +12,11 @@ on:
       kernel_repo:
         description: "Kernel git repository URL"
         required: false
-        default: "https://github.com/Yosaki-sonako/linux-remeizu.git"
+        default: "https://github.com/Yosaki-sonako/linux-m681.git"
       kernel_ref:
         description: "Kernel branch/tag to build"
         required: false
-        default: "m681-fix"
+        default: "m681-6.18"
       extra:
         description: "Merge optional fragment (PANFROST / audio / thermal / FT touch)"
         type: boolean
@@ -51,8 +51,8 @@ jobs:
     env:
       ARCH: arm64
       CROSS_COMPILE: aarch64-linux-gnu-
-      KERNEL_REPO: ${{ inputs.kernel_repo || 'https://github.com/Yosaki-sonako/linux-remeizu.git' }}
-      KERNEL_REF: ${{ inputs.kernel_ref || 'm681-fix' }}
+      KERNEL_REPO: ${{ inputs.kernel_repo || 'https://github.com/Yosaki-sonako/linux-m681.git' }}
+      KERNEL_REF: ${{ inputs.kernel_ref || 'm681-6.18' }}
       # M681 LK layout (verified on real hardware via recovery partition):
       #   base 0x40078000 + kernel_offset 0x8000  -> 0x40080000
       #   base + ramdisk_offset 0x04f88000        -> 0x45000000
